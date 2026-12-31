@@ -53,7 +53,6 @@ NBM_SNOW = {"conus", "ak"}  # the regions with snow amounts there
 NBM_MAX_AGE_H = 24
 AFTERNOON = 15  # the hour of the day the Nautical wind is for, by the sun
 ZIP_RAIN = "https://github.com/Megaden44-2/gladskies-map-data/releases/download/live-data/zip-rain.bin"
-ZIP_RAIN_FIRST = "https://github.com/Megaden44-2/weatherhub/releases/download/live-data/zip-rain.bin"  # where it was before this repository's first run
 ZIP_KM = 15  # a zip off the edge of the map takes the nearest spot this close
 TOO_WARM = 2  # °C: where there are no snow amounts, a night this mild means none
 
@@ -488,10 +487,7 @@ def main():
             layers["sail"] = {"step": nautical.STEP, "files": put(winds), "gusts": put(gusts), "regions": nautical.places(sail)}
     amounts, zips = at_zips(got, regions, ["precip", "snow"])
     try:
-        try:
-            old = live.get(ZIP_RAIN)
-        except urllib.error.HTTPError:
-            old = live.get(ZIP_RAIN_FIRST)
+        old = live.get(ZIP_RAIN)
     except Exception as err:  # not there yet, or it's just being replaced
         print("no earlier zip-rain.bin:", err)
         old = b""
