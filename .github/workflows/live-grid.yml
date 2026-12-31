@@ -1,0 +1,88 @@
+# Every 15 minutes: turn NOAA's newest map of current conditions (RTMA, 2.5 km) and its satellites' clouds into small pictures for the
+# live map (scripts/build-live-grid.py) and upload them to the "live-data" release, where the site reads them
+# (worker/livegrid.js). Nothing is committed, so the site isn't redeployed. Past 3 hours without a new map,
+# the live map goes back to blending its 150 cities.
+#
+# GitHub starts this repository's scheduled runs hours late, so each run starts the next one itself (the "next" job).
+# It waits in the "live-map-timer" environment, whose 12-minute wait timer (Settings > Environments) uses no runner.
+# It starts live-day.yml twice an hour and forecast-map.yml once an hour too. The schedules only restart things if that ever stops.
+name: Live map grid
+
+on:
+  schedule:
+    - cron: "4,34 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: live-grid
+      cancel-in-progress: false
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install numpy scipy pillow eccodes h5py
+      - run: python3 scripts/build-live-grid.py out
+      # Started by hand on another branch, it only tests the build.
+      - name: Upload
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release view live-data > /dev/null 2>&1 ||
+            gh release create live-data --prerelease --title "Live map data" --notes "Current conditions for the site's live map, replaced every 15 minutes by .github/workflows/live-grid.yml. Not a software release."
+          # The pictures first, then the file that names them, so the site never points at a missing picture.
+          gh release upload live-data out/*.png --clobber
+          gh release upload live-data out/live-grid.json --clobber
+          # The same map at every zip and airport, which corrects the zip pages' "Right now" (worker/spots.js).
+          gh release upload live-data out/live-spots.bin --clobber
+          # The satellites' clouds at every zip (worker/spots.js). Not there while both satellites are down.
+          if [ -f out/live-sky.bin ]; then gh release upload live-data out/live-sky.bin --clobber; fi
+          # Keep the last 4 sets for pages that are already open.
+          gh release view live-data --json assets --jq '.assets[].name' | grep -E '^(temp|feels|dew|wind|gust|cloud|uv)-[0-9]{12}\.png$' > names.txt
+          sed -E 's/^.*-([0-9]+)\.png$/\1/' names.txt | sort -ur | tail -n +5 | while read -r stamp; do
+            grep -- "-$stamp.png" names.txt | while read -r name; do gh release delete-asset live-data "$name" --yes; done
+          done
+
+  next:
+    needs: build
+    # A failed build is tried again too, but not one someone canceled.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: live-map-timer
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Start the next run
+        run: |
+          runs="repos/$GH_REPO/actions/workflows"
+          age() { echo $(( ($(date +%s) - $(date -d "$1" +%s)) / 60 )); }
+          # Without its wait timer this would start runs nonstop: stop instead.
+          started=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+          if [ "$(age "$started")" -lt 10 ]; then
+            echo "::error::The live-map-timer environment has no wait timer: set it to 12 minutes."
+            exit 1
+          fi
+          # Another run started meanwhile (by schedule or by hand): that one carries on.
+          newest=$(gh api "$runs/live-grid.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].id')
+          if [ "$newest" != "$GITHUB_RUN_ID" ]; then echo "Run $newest carries on."; exit 0; fi
+          gh api -X POST "$runs/live-grid.yml/dispatches" -f ref=main
+          day=$(gh api "$runs/live-day.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].created_at // "2000-01-01"')
+          if [ "$(age "$day")" -ge 25 ]; then gh api -X POST "$runs/live-day.yml/dispatches" -f ref=main; fi
+          week=$(gh api "$runs/forecast-map.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].created_at // "2000-01-01"')
+          if [ "$(age "$week")" -ge 55 ]; then gh api -X POST "$runs/forecast-map.yml/dispatches" -f ref=main; fi
