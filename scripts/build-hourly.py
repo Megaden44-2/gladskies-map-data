@@ -23,6 +23,9 @@ averages many models, so on its own its amounts spread a drizzle over everywhere
 The score is the site's own for an hour (hour_score in scripts/map_score.py), with the hour's chance and amount of rain
 from the National Blend everywhere: NDFD has rain only by 6 and 12 hours.
 
+zip-hours.bin has each hour's rain at every zip (write_rain), from the present hour on, so its page times showers as the
+map does: the amount from the same model as the map's rain, the chance from the National Blend.
+
 The site shows the 12 hours after the present one. HOURS is a few more, so there are still 12 when the next run is late.
 
 .github/workflows/forecast-map.yml runs this about every hour and uploads OUT to the "live-data" release. OUT gets
@@ -71,6 +74,8 @@ RAIN_MIN = 5  # weaker echoes hardly ever reach the ground
 RAIN_GRID = {"conus": (37, 29.5), "ak": (37, 18), "hi": (48, 48), "pr": (60, 60)}
 RAIN_STEP = 0.5  # dBZ between two grays: finer only makes the pictures bigger
 RAIN_MM = 0.25  # an hour's least measurable rain (0.01 inch)
+ZIP_MM = 0.1  # stands for an hour that starts with rain on the map and then has next to none
+ZIP_STEP = 0.04  # the amounts are kept as square roots, in these steps
 MAX_ISSUE_H = 6  # a region whose newest forecast is older is left out
 
 
@@ -275,14 +280,20 @@ def add_clouds(got, regions, now, hours):
         print(region, "clouds, change from the offices':", np.nanmean(abs(g["cloud"] - office), axis=(1, 2)).round().tolist(), flush=True)
 
 
-def write_clouds(path, got, regions, hours):
-    """The clouds at every zip, little-endian: float64 first hour (ms), uint32 count, uint32 hours, count uint32 zips, then
-    one uint8 per zip for each hour (%, 255 = no data). worker/spots.js reads it."""
+def zip_spots():
+    """Every zip, in order, and where it is."""
     at = {}
     for file in glob.glob(os.path.join(HERE, "..", "public", "data", "zips", "*.json")):
         at.update({int(z): v[:2] for z, v in json.load(open(file)).items()})
     zips = np.array(sorted(at))
     lat, lon = np.array([at[z] for z in zips]).T
+    return zips, lat, lon
+
+
+def write_clouds(path, got, regions, hours):
+    """The clouds at every zip, little-endian: float64 first hour (ms), uint32 count, uint32 hours, count uint32 zips, then
+    one uint8 per zip for each hour (%, 255 = no data). worker/spots.js reads it."""
+    zips, lat, lon = zip_spots()
     out = np.full((len(hours), len(zips)), np.nan)
     for region, g in got.items():
         for h in range(len(hours)):
@@ -292,6 +303,75 @@ def write_clouds(path, got, regions, hours):
         f.write(np.array([hours[0].timestamp() * 1000], "<f8").tobytes() + np.array([len(zips), len(hours)], "<u4").tobytes())
         f.write(zips.astype("<u4").tobytes() + np.where(np.isnan(out), 255, np.rint(np.nan_to_num(out))).astype(np.uint8).tobytes())
     print("clouds at", int(np.isfinite(out[0]).sum()), "of", len(zips), "zips")
+
+
+def hour_amount(url, lead):
+    """The rain in the hour up to lead in a file of HRRR's, raw. Its first hour is in there twice, alike."""
+    return message(url, index(url) or [], f":APCP:surface:{lead - 1}-{lead} hour acc fcst:")
+
+
+def zip_rain(region, r, now, hours, lat, lon):
+    """(hours, spots) of rain (mm, snow melted) and of the chance of any (%), NaN outside the region. An hour's rain is what
+    falls from it to the next. hours starts with the present one."""
+    inside = np.flatnonzero((lat <= r["north"]) & (lat >= r["south"]) & (lon >= r["west"]) & (lon <= r["east"]))
+    spots = live.xyz(lat[inside], lon[inside])
+    mm, chance = (np.full((len(hours), len(lat)), np.nan, np.float32) for _ in range(2))
+    ends = [t + HOUR for t in hours]
+
+    def nearest(raw, k):
+        """Where the spots are in a field: the k squares around each, none where it's far from the nearest."""
+        _, glat, glon = live.decode(raw, True)
+        dist, near = cKDTree(live.xyz(glat, glon)).query(spots, k=k, workers=-1)
+        return near, (dist if k == 1 else dist[:, 0]) > 8
+
+    pattern = BLEND.replace("{region}", {"conus": "co"}.get(region, region))
+    run, leads = newest_run(pattern, now, ends)
+    with cf.ThreadPoolExecutor(8) as pool:
+        raws = list(pool.map(lambda h: hour_rain(pattern.format(t=run, h=h), h), leads))
+    near, far = nearest(raws[0][0], 1)
+    for h, (amount, likely) in enumerate(raws):
+        likely = live.decode(likely)[near]
+        chance[h][inside] = np.where(far, np.nan, likely)
+        if RAIN[region][2]:  # as region_rain: wet where it's more likely than not
+            mm[h][inside] = np.where(far, np.nan, np.where(likely >= 50, np.maximum(live.decode(amount)[near], RAIN_MM), 0))
+    if RAIN[region][2]:
+        return mm, chance
+
+    pattern, field, _ = RAIN[region]
+    run, leads = newest_run(pattern, now, ends)
+    with cf.ThreadPoolExecutor(8) as pool:
+        amounts = list(pool.map(lambda h: hour_amount(pattern.format(t=run, h=h), h), leads))
+        echoes = list(pool.map(lambda h: message(pattern.format(t=run, h=h), index(pattern.format(t=run, h=h)) or [], f"{field}{h} hour fcst:"), leads[:-1]))
+    near, far = nearest(amounts[0], 9)  # a shower is never exactly where the model has it: about 9 km around
+    for h, raw in enumerate(amounts):
+        v = live.decode(raw)[near].mean(axis=1)
+        if h:  # the map's picture of this hour; the present one has the radar instead
+            v = np.where(live.decode(echoes[h - 1])[near[:, 0]] >= RAIN_MIN, np.maximum(v, ZIP_MM), v)
+        mm[h][inside] = np.where(far, np.nan, v)
+    return mm, chance
+
+
+def write_rain(path, regions, now, hours):
+    """The next hours' rain at every zip, little-endian: float64 first hour (ms), uint32 count, uint32 hours, count uint32
+    zips, then one uint8 per zip for each hour of rain (square root of mm, in steps of ZIP_STEP), and as many again of the chance
+    of any (%). 255 = no data. worker/rain.js reads it. A region that can't be had is left empty."""
+    zips, lat, lon = zip_spots()
+    mm, chance = (np.full((len(hours), len(zips)), np.nan, np.float32) for _ in range(2))
+    for region, r in regions.items():
+        try:
+            got = zip_rain(region, r, now, hours, lat, lon)
+        except Exception:
+            traceback.print_exc()
+            continue
+        for out, v in zip((mm, chance), got):
+            out[:] = np.where(np.isnan(out), v, out)
+    if not np.isfinite(mm).any():
+        raise RuntimeError("no rain for any zip")
+    code = lambda v: np.where(np.isnan(v), 255, np.clip(np.rint(np.nan_to_num(v)), 0, 254)).astype(np.uint8).tobytes()
+    with open(path, "wb") as f:
+        f.write(np.array([hours[0].timestamp() * 1000], "<f8").tobytes() + np.array([len(zips), len(hours)], "<u4").tobytes())
+        f.write(zips.astype("<u4").tobytes() + code(np.sqrt(np.maximum(mm, 0)) / ZIP_STEP) + code(chance))
+    print("rain at", int(np.isfinite(mm[0]).sum()), "of", len(zips), "zips, share wet:", np.nanmean(mm >= ZIP_MM, axis=1).round(3).tolist(), flush=True)
 
 
 def region_sail(region, now, hours):
@@ -389,6 +469,10 @@ def main():
             traceback.print_exc()
     if "conus" in rain:  # or the map goes without hours for the radar, and keeps the rest
         grids["rain"] = rain
+    try:
+        write_rain(os.path.join(dest, "zip-hours.bin"), regions, now, [first - HOUR, *hours[:-1]])
+    except Exception:  # the zip pages then keep the local office's hours
+        traceback.print_exc()
     sail = {}
     sail_hours = [first - HOUR, *hours]  # its Now is this hour's forecast
     for region in regions:
