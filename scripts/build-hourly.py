@@ -144,13 +144,15 @@ def index(url):
 
 
 def newest_run(pattern, now, hours):
-    """The newest model run that reaches the last hour, and how far ahead of it each hour is."""
+    """The newest model run with a file for every hour, and how far ahead of it each hour is. The files of a run come out
+    over several minutes in no set order, so the last hour's can be there before the first's."""
     this_hour = now.replace(minute=0, second=0, microsecond=0)
     for age in range(MAX_RUN_H + 1):
         run = this_hour - age * HOUR
         leads = [round((t - run) / HOUR) for t in hours]
-        if index(pattern.format(t=run, h=leads[-1])):
-            return run, leads
+        with cf.ThreadPoolExecutor(8) as pool:
+            if all(pool.map(lambda h: index(pattern.format(t=run, h=h)), leads)):
+                return run, leads
     raise RuntimeError(f"no recent model run at {pattern}")
 
 
