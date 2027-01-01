@@ -78,6 +78,8 @@ jobs:
           gh release upload live-data out/hourly-grid.json --clobber
           # The same clouds at every zip, for the zip pages (worker/spots.js).
           gh release upload live-data out/zip-clouds.bin --clobber
+          # And each hour's rain (worker/rain.js). Without it the last one stands until its hours run out.
+          if [ -f out/zip-hours.bin ]; then gh release upload live-data out/zip-hours.bin --clobber; fi
           # Keep the last 3 for pages that are already open.
           gh release view live-data --json assets --jq '.assets[].name' | { grep -E '^hours-[0-9]{12}\.bin$' || true; } | sort -r | tail -n +4 |
             while read -r name; do gh release delete-asset live-data "$name" --yes; done
